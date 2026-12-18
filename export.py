@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11,<3.13"
-# dependencies = ["torch>=2.4", "transformers", "numpy", "onnx", "onnxsim>=0.4", "onnxruntime", "pillow"]
+# dependencies = ["torch>=2.4", "transformers", "numpy", "onnx", "onnxruntime", "pillow"]
 # ///
 """Depth Anything V2 Small, rebuilt for the RVC2 (Myriad X) with the same weights, exported to ONNX.
 
@@ -13,7 +13,11 @@ the patch embedding on:
   - every Linear is a 1x1 conv, which the neural compute engine runs (MLP 5 ms, attention 12 ms);
   - LayerNorm is taken over dim 1;
   - the 6 attention heads are reshapes of the channel axis;
-  - the position embedding is interpolated once, for this input size, and stored as a constant.
+  - the position embedding is interpolated once, for this input size, and stored as a constant;
+  - the tokens (patches + CLS) are padded to a multiple of 32 (--pad) and the pad keys masked out of
+    attention, so the result is exact: the SHAVE matmul kernels want aligned sizes. 222 -> 224
+    tokens took the model from 3.9 to 5.1 fps; 228 (a multiple of 4) gave 4.0, 232 (8) 4.6,
+    240 (16) 4.9, 256 4.7.
 Layers 3, 6, 9 and 12 go through the final LayerNorm, drop the CLS token and enter the original
 DPT neck and head as [1, 384, gh, gw] maps.
 
@@ -36,12 +40,14 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--size", default="182x238", help="HxW, multiples of 14")
 ap.add_argument("--gelu", default="erf", choices=["erf", "tanh", "sigmoid"])
 ap.add_argument("--check", default="", help="glob of images to compare the rebuild with the original on")
+ap.add_argument("--pad", type=int, default=32, help="pad the token count to a multiple of this (masked, exact); 0: no padding")
 ap.add_argument("--u8bgr", action="store_true", help="take raw BGR 0..255 (a camera's BGR888p frames); normalise inside the model")
 ap.add_argument("--no-export", action="store_true")
 a = ap.parse_args()
 H, W = map(int, a.size.split("x"))
 assert H % 14 == 0 and W % 14 == 0, "height and width must be multiples of 14"
-gh, gw = H // 14, W // 14; N = gh * gw + 1
+gh, gw = H // 14, W // 14; N0 = gh * gw + 1  # patches + CLS
+N = -(-N0 // a.pad) * a.pad if a.pad else N0  # tokens the encoder runs on, padded
 R = "depth-anything/Depth-Anything-V2-Small-hf"
 ref = AutoModelForDepthEstimation.from_pretrained(R, attn_implementation="eager").eval().requires_grad_(False)
 cfg = ref.config.backbone_config
@@ -81,11 +87,14 @@ class Block(torch.nn.Module):
         at = L.attention
         self.q, self.k, self.v, self.o = (conv1x1(at.q_proj), conv1x1(at.k_proj), conv1x1(at.v_proj), conv1x1(at.o_proj))
         self.fc1, self.fc2 = conv1x1(L.mlp.fc1), conv1x1(L.mlp.fc2)
+        # Pad tokens: their keys get -10000 added, so softmax gives them 0 weight; real tokens are exact.
+        self.mask = torch.nn.Parameter(torch.cat([torch.zeros(N0), torch.full((N - N0,), -10000.0)])[None, None, :]) if N != N0 else None
         self.ls1 = torch.nn.Parameter(chan(L.layer_scale1.lambda1)); self.ls2 = torch.nn.Parameter(chan(L.layer_scale2.lambda1))
     def forward(self, x):
         h = self.n1(x)
         q = self.q(h).reshape(HEADS, D, N) * D ** -0.5; k = self.k(h).reshape(HEADS, D, N); v = self.v(h).reshape(HEADS, D, N)
-        att = torch.softmax(torch.matmul(q.transpose(1, 2), k), dim=-1)
+        s = torch.matmul(q.transpose(1, 2), k)
+        att = torch.softmax(s if self.mask is None else s + self.mask, dim=-1)
         x = x + self.ls1 * self.o(torch.matmul(v, att.transpose(1, 2)).reshape(1, C, 1, N))
         return x + self.ls2 * self.fc2(gelu(self.fc1(self.n2(x))))
 
@@ -101,9 +110,10 @@ class DAMyriad(torch.nn.Module):
             self.mean = torch.nn.Parameter(torch.tensor([0.406, 0.456, 0.485])[None, :, None, None] * 255)
             self.inv_std = torch.nn.Parameter(1 / (torch.tensor([0.225, 0.224, 0.229])[None, :, None, None] * 255))
         with torch.no_grad():
-            pos = emb.interpolate_pos_encoding(torch.zeros(1, N, C), H, W)  # [1, N, C]
+            pos = emb.interpolate_pos_encoding(torch.zeros(1, N0, C), H, W)  # [1, N0, C]
         self.cls_pos = torch.nn.Parameter((emb.cls_token[0, 0] + pos[0, 0])[None, :, None, None].clone())
-        self.pos = torch.nn.Parameter(pos[0, 1:].T.reshape(1, C, 1, N - 1).clone())
+        self.pos = torch.nn.Parameter(pos[0, 1:].T.reshape(1, C, 1, N0 - 1).clone())
+        self.pad = torch.nn.Parameter(torch.zeros(1, C, 1, N - N0)) if N != N0 else None
         self.blocks = torch.nn.ModuleList(Block(L) for L in ref.backbone.encoder.layer)
         self.norm = LN(ref.backbone.layernorm)
         self.neck, self.head = ref.neck, ref.head
@@ -112,13 +122,13 @@ class DAMyriad(torch.nn.Module):
             # The clamp is a no-op (normalised pixels stay within +-2.7). It stops the compiler folding
             # the 1/58 into the patch conv's weights, half of which would then flush to zero.
             img = torch.clamp((img - self.mean) * self.inv_std, -8, 8)
-        x = self.patch(img).reshape(1, C, 1, N - 1) + self.pos
-        x = torch.cat([self.cls_pos, x], dim=3)
+        x = self.patch(img).reshape(1, C, 1, N0 - 1) + self.pos
+        x = torch.cat([self.cls_pos, x] + ([] if self.pad is None else [self.pad]), dim=3)
         maps = []
         for i, b in enumerate(self.blocks):
             x = b(x)
             if i + 1 in (3, 6, 9, 12):
-                maps.append(self.norm(x)[:, :, :, 1:].reshape(1, C, gh, gw))
+                maps.append(self.norm(x)[:, :, :, 1:N0].reshape(1, C, gh, gw))
         feats = [self.neck.reassemble_stage.layers[i](m) for i, m in enumerate(maps)]
         feats = [self.neck.convs[i](f) for i, f in enumerate(feats)]
         return self.head(self.neck.fusion_stage(feats), gh, gw)
@@ -138,8 +148,10 @@ if a.check:
     if not worst: raise SystemExit(f"no images match {a.check!r}")
     print(f"gelu {a.gelu}: worst |rebuild - original| / peak over {len(worst)} images: {max(worst):.2e} (median {np.median(worst):.2e})")
 if not a.no_export:
-    import onnx, onnxsim
+    import onnx
     out = f"dam_{H}x{W}_{a.gelu}{'_u8bgr' if a.u8bgr else ''}.onnx"
     torch.onnx.export(net, (torch.randn(1, 3, H, W),), out, opset_version=12, input_names=["bgr" if a.u8bgr else "image"], output_names=["disparity"], dynamo=False)
-    m, ok = onnxsim.simplify(onnx.load(out)); assert ok; onnx.save(m, out)
+    # No onnxsim: it folds GELU's x0.5 into fc2, and then the compiler no longer recognises the GELU
+    # and runs it as 4 separate ops instead of its own Gelu (8% of the frame).
+    m = onnx.load(out)
     print(out, dict(sorted(collections.Counter(n.op_type for n in m.graph.node).items(), key=lambda kv: -kv[1])))

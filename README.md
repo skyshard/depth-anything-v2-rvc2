@@ -10,13 +10,13 @@ far too slowly and then crashes the device.
 
 | Blob (in Releases) | Input | Alone | Beside stereo (7 shaves) | One frame, host→OAK→host |
 |---|---|---|---|---|
-| `dam_182x238_erf_u8bgr_*sh.blob` | 238×182 BGR888p | 3.6 fps | 3.75 fps, stereo stays at 14.9 fps | 271 ms |
-| `dam_252x336_erf_u8bgr_*sh.blob` | 336×252 BGR888p | 2.0 fps | 2.1 fps, stereo drops to 7.9 fps | 502 ms |
+| `dam_182x238_erf_u8bgr_*sh.blob` | 238×182 BGR888p | 5.3 fps | 5.3 fps, stereo stays at 14.9 fps | 191 ms |
+| `dam_252x336_erf_u8bgr_*sh.blob` | 336×252 BGR888p | 2.3 fps | 2.4 fps, stereo drops to 9.5 fps | 423 ms |
 
 Measured on an OAK-D Lite over USB with DepthAI 3.13. The stereo is the ROBOTICS preset at 640×400,
 15 fps. The model uses 56–77 MB of the 333 MB of DDR available to the pipeline. On 14 indoor photos
-the OAK's output has a correlation of ≥ 0.9988 with the original PyTorch model's (median difference
-0.1–0.9% of the output's range, fp16).
+the OAK's output has a correlation of ≥ 0.997 with the original PyTorch model's (median 1.0; median
+difference 0.3–0.4% of the output's range, fp16).
 
 The output is relative inverse depth ("disparity", larger = nearer), 1×H×W, like the original
 model's. Scale and shift are unknown per frame, so fit them to something metric, for example the
@@ -46,8 +46,38 @@ The whole model exported straight from the original crashed the device
 - Layers 3, 6, 9 and 12 go through the final LayerNorm and drop the CLS token. They then enter the
   original DPT neck and head as `[1, 384, H/14, W/14]` maps.
 - The attention is plain eager math: opset 12, which these compilers need, has no fused attention op.
+- The tokens (patches + CLS) are padded to a multiple of 32, and the pad keys are masked out of the
+  softmax, so the result is exact. The two attention MatMuls run on the SHAVEs, and their kernels
+  want aligned sizes. At 182×238 there are 222 tokens:
+
+  | Tokens | 222 | 228 | 232 | 240 | **224** | 256 |
+  |---|---|---|---|---|---|---|
+  | fps | 3.90 | 3.98 | 4.63 | 4.92 | **5.12** | 4.73 |
+
+- The ONNX is not run through onnxsim. It folds GELU's ×0.5 into the next conv, and then Model
+  Optimizer no longer recognises the GELU, so it runs 4 separate ops instead of its own `Gelu`
+  (3.61 → 3.90 fps).
 
 On the CPU the rebuild matches the original to within 2e-5 of the output's peak.
+
+Where the time goes at 182×238 (6 SHAVEs). Each figure is what the frame saved when that part was
+removed; those variants are for timing only and give wrong outputs.
+
+| Part | Straight rebuild | With GELU fused and 224 tokens |
+|---|---|---|
+| Attention MatMuls, softmax, transposes | 111 ms | 58 ms |
+| GELU | 29 ms | fused |
+| DPT neck and head | 25 ms | 37 ms |
+| LayerNorm statistics | 13 ms | not re-measured |
+| Frame | 277 ms | 195 ms |
+
+What didn't help:
+- Laying the tokens out as a 2-D grid for the 1×1 convs: 14×16, 7×32 and 4×56 were all slower.
+- Six 2-D matmuls in place of one batched matmul.
+- Transposing k instead of the attention matrix.
+- The Myriad's built-in MVN for LayerNorm: it can't normalise over channels alone.
+- Computing the head's last 3×3 conv at half resolution is 9% faster, but it softens edges (11%
+  median worst-pixel error), so it isn't used.
 
 GELU: the exact erf form costs nothing extra on the device. The tanh approximation is 0.4% off, and
 `x·sigmoid(1.702x)` is 25% off. Use `--gelu erf`, the default.
@@ -113,7 +143,7 @@ How `compile.sh` builds the blob:
 
 ## Notes
 
-- The OAK's output differs most from the CPU's (worst pixel 6–14% of range) on dark,
+- The OAK's output differs most from the CPU's (worst pixel 10–14% of range) on dark,
   low-contrast photos. That comes from fp16 in the deeper layers. Correlation stays ≥ 0.9988.
 - More threads (`setNumInferenceThreads(2)`) don't help: one inference already takes all the
   SHAVEs it was compiled for.
