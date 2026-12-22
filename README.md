@@ -10,13 +10,14 @@ far too slowly and then crashes the device.
 
 | Blob (in Releases) | Input | Alone | Beside stereo (7 shaves) | One frame, host→OAK→host |
 |---|---|---|---|---|
-| `dam_182x238_erf_u8bgr_*sh.blob` | 238×182 BGR888p | 5.3 fps | 5.3 fps, stereo stays at 14.9 fps | 191 ms |
-| `dam_252x336_erf_u8bgr_*sh.blob` | 336×252 BGR888p | 2.3 fps | 2.4 fps, stereo drops to 9.5 fps | 423 ms |
+| `dam_182x238_erf_u8bgr_*sh.blob` | 238×182 BGR888p | 5.3 fps | 5.4 fps, stereo stays at 15 fps | 191 ms |
+| `dam_252x336_erf_u8bgr_*sh.blob` | 336×252 BGR888p | 2.3 fps | 2.4 fps, stereo stays at 15 fps | 423 ms |
 
 Measured on an OAK-D Lite over USB with DepthAI 3.13. The stereo is the ROBOTICS preset at 640×400,
 15 fps. The model uses 56–77 MB of the 333 MB of DDR available to the pipeline. On 14 indoor photos
 the OAK's output has a correlation of ≥ 0.997 with the original PyTorch model's (median 1.0; median
-difference 0.3–0.4% of the output's range, fp16).
+difference 0.3–0.4% of the output's range, fp16). Both run at the same input size: this measures the
+port, not what the small input loses against the original's 518×518.
 
 The output is relative inverse depth ("disparity", larger = nearer), 1×H×W, like the original
 model's. Scale and shift are unknown per frame, so fit them to something metric, for example the
