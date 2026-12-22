@@ -10,18 +10,26 @@
 #
 # MYRIAD_ENABLE_MX_BOOT NO is what lets compile_tool run with no OAK attached; without it, it fails
 # with "MYRIAD device is not opened".
+#
+# The ONNX can be anywhere (relative or absolute path); the blob always goes to this repo's blobs/.
 set -e
-cd "$(dirname "$0")"
-onnx=$1; shaves=${2:-6}; stem=$(basename "${onnx%.onnx}")
-[ -f "$onnx" ] || { echo "usage: $0 MODEL.onnx [SHAVES]"; exit 1; }
+[ -f "${1:-}" ] || { echo "usage: $0 MODEL.onnx [SHAVES]"; exit 1; }
+onnx=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")  # absolute, before the cd below
+shaves=${2:-6}; stem=$(basename "${onnx%.onnx}")
+case $shaves in '' | *[!0-9]*) echo "SHAVES must be a number, got '$shaves'"; exit 1 ;; esac
 case $stem in *_u8bgr) ip=U8 ;; *) ip=FP16 ;; esac
+cd "$(dirname "$0")"
 image=localhost/ov2022.1-myriad
 podman image exists $image || podman build --platform linux/amd64 -t $image -f Containerfile .
 mkdir -p blobs
-podman run --rm --platform linux/amd64 --memory 3g -v "$PWD":/w -w /w $image bash -c "
-  set -e
-  mo --input_model '/w/$onnx' --data_type FP16 --output_dir /tmp/ir --model_name m | tail -2
-  printf 'MYRIAD_NUMBER_OF_SHAVES $shaves\nMYRIAD_NUMBER_OF_CMX_SLICES $shaves\nMYRIAD_ENABLE_MX_BOOT NO\n' > /tmp/vpu.conf
-  /opt/ov/tools/compile_tool/compile_tool -m /tmp/ir/m.xml -d MYRIAD -ip $ip -op FP16 -c /tmp/vpu.conf -o '/w/blobs/${stem}_${shaves}sh.blob' | tail -1
-"
+# Values go in as environment variables, not pasted into the script, so odd file names can't break it.
+podman run --rm --platform linux/amd64 --memory 3g \
+  -v "$(dirname "$onnx")":/in:ro -v "$PWD/blobs":/out \
+  -e ONNX="/in/$(basename "$onnx")" -e OUT="/out/${stem}_${shaves}sh.blob" -e SHAVES="$shaves" -e IP="$ip" \
+  $image bash -c '
+  set -eo pipefail
+  mo --input_model "$ONNX" --data_type FP16 --output_dir /tmp/ir --model_name m | tail -2
+  printf "MYRIAD_NUMBER_OF_SHAVES %s\nMYRIAD_NUMBER_OF_CMX_SLICES %s\nMYRIAD_ENABLE_MX_BOOT NO\n" "$SHAVES" "$SHAVES" > /tmp/vpu.conf
+  /opt/ov/tools/compile_tool/compile_tool -m /tmp/ir/m.xml -d MYRIAD -ip "$IP" -op FP16 -c /tmp/vpu.conf -o "$OUT" | tail -1
+'
 ls -l "blobs/${stem}_${shaves}sh.blob"

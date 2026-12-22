@@ -39,7 +39,7 @@ for f in fs:
         m = dai.NNData(); m.addTensor(iname, x.astype(np.float16))
     qi.send(m)
     oak = np.array(qo.get().getFirstTensor(), np.float32).reshape(H, W)
-    rng = cpu.max() - cpu.min(); name = os.path.splitext(os.path.basename(f))[0]
+    rng = max(cpu.max() - cpu.min(), 1e-9); name = os.path.splitext(os.path.basename(f))[0]
     print(f"{name}  worst |oak-cpu| {np.abs(oak - cpu).max() / rng * 100:5.2f}% of range, "
           f"median {np.median(np.abs(oak - cpu)) / rng * 100:5.2f}%, corr {np.corrcoef(oak.ravel(), cpu.ravel())[0, 1]:.5f}")
     if a.save:

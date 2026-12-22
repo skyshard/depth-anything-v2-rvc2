@@ -1,10 +1,12 @@
 # /// script
 # requires-python = ">=3.11,<3.13"
-# dependencies = ["torch>=2.4", "transformers", "numpy", "onnx", "onnxruntime", "pillow"]
+# dependencies = ["torch>=2.4", "transformers==5.27.1", "numpy", "onnx", "onnxruntime", "pillow"]
+# # transformers is pinned: the rebuild reads its private layer names (attention.q_proj, layer_scale1.lambda1, ...),
+# # which differ in 4.x.
 # ///
 """Depth Anything V2 Small, rebuilt for the RVC2 (Myriad X) with the same weights, exported to ONNX.
 
-    uv run export.py --size 182x238 [--gelu erf|tanh|sigmoid] [--check 'images/*.jpg']
+    uv run export.py --size 182x238 [--u8bgr] [--pad 32] [--gelu erf|tanh|sigmoid] [--check 'images/*.jpg']
 
 Why a rebuild: the RVC2's compiler turns a Linear applied to a token sequence [1, N, C] into a Gemm
 that runs on the SHAVE vector cores. That is slow (one ViT-S layer's MLP: 86 ms at 222 tokens, its

@@ -19,7 +19,7 @@ ap = argparse.ArgumentParser(); ap.add_argument("blob"); ap.add_argument("--save
 a = ap.parse_args()
 blob = dai.OpenVINO.Blob(a.blob)
 itensor = next(iter(blob.networkInputs.values()))
-if itensor.dataType != dai.TensorInfo.DataType.U8F: raise SystemExit("demo.py needs a U8 blob (compile.sh without --raw)")
+if itensor.dataType != dai.TensorInfo.DataType.U8F: raise SystemExit("demo.py needs a U8 blob: export.py --u8bgr, then compile.sh")
 W, H = itensor.dims[0], itensor.dims[1]
 
 p = dai.Pipeline()
@@ -33,7 +33,13 @@ q_pass = nn.passthrough.createOutputQueue(maxSize=2, blocking=False)
 p.start()
 t0 = time.monotonic(); n = 0
 while p.isRunning():
-    out = q_nn.get(); frame = q_pass.get().getCvFrame(); n += 1
+    out = q_nn.get(); pas = q_pass.get(); n += 1
+    # The two queues drop frames independently, so pair them by sequence number (the NN's output
+    # carries its input frame's).
+    while out.getSequenceNum() != pas.getSequenceNum():
+        if out.getSequenceNum() < pas.getSequenceNum(): out = q_nn.get()
+        else: pas = q_pass.get()
+    frame = pas.getCvFrame()
     d = np.array(out.getFirstTensor(), np.float32).reshape(H, W)
     d = cv2.applyColorMap(((d - d.min()) / (d.max() - d.min() + 1e-6) * 255).astype(np.uint8), cv2.COLORMAP_INFERNO)
     view = np.hstack([frame, d])
