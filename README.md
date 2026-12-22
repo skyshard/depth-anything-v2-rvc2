@@ -79,6 +79,10 @@ What didn't help:
 - The Myriad's built-in MVN for LayerNorm: it can't normalise over channels alone.
 - Computing the head's last 3×3 conv at half resolution is 9% faster, but it softens edges (11%
   median worst-pixel error), so it isn't used.
+- One fused q/k/v conv (384→1152) and a split: slower (5.7 vs 5.9 fps alone, 7 shaves).
+- Folding the attention's ×1/8 into q's weights: no change; Model Optimizer already folds it.
+- Scores computed as kᵀq with the softmax over the keys, so the attention matrix needs no
+  transpose: no change.
 
 GELU: the exact erf form costs nothing extra on the device. The tanh approximation is 0.4% off, and
 `x·sigmoid(1.702x)` is 25% off. Use `--gelu erf`, the default.
@@ -145,7 +149,15 @@ How `compile.sh` builds the blob:
 ## Notes
 
 - The OAK's output differs most from the CPU's (worst pixel 10–14% of range) on dark,
-  low-contrast photos. That comes from fp16 in the deeper layers. Correlation stays ≥ 0.9988.
+  low-contrast photos. Correlation stays ≥ 0.9988 on those 14 photos. On 9 frames from a small
+  robot's camera, often looking at walls and floors, it went down to 0.986 (median difference
+  0.5–3.3% of range), the worst on a bright, washed-out frame.
+- That error is the Myriad's arithmetic, not fp16 as such: the same model in fp16 on a CPU stays
+  at ≥ 0.9996 on those frames. Comparing every layer on the device, each step loses 5–10× what
+  fp16 rounding would: the patch embedding is 0.6% off, the first LayerNorm doubles that, and the
+  softmax magnifies it (scores in blocks 1–4 reach 60–350). None of these changed it: padding
+  with copies of the CLS token or not padding at all; scaling LayerNorm's centred values by a
+  power of two before squaring; and LayerNorm's means as 1×1 convs, which was 3× worse.
 - More threads (`setNumInferenceThreads(2)`) don't help: one inference already takes all the
   SHAVEs it was compiled for.
 - The same rewrite (Linear → 1×1 conv on `[1, C, 1, N]` tokens) should help other ViTs on RVC2.
